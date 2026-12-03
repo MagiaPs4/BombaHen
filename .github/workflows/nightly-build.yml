@@ -1,0 +1,217 @@
+# Build FonSyHen on every push to dev and publish a rolling nightly-build.
+name: nightly-build
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  nightly-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PS5_PAYLOAD_SDK: ${{ github.workspace }}/.ps5-payload-sdk
+      LLVM_CONFIG: /usr/lib/llvm-18/bin/llvm-config
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore script execute bits
+        # Windows checkouts (e.g. via GitHub Desktop) don't preserve the
+        # Unix executable bit, so shell scripts can land in the repo as
+        # non-executable. The build itself no longer depends on this (it
+        # invokes scripts.sh through "bash", not "./"), but this keeps any
+        # direct "./scripts/..." invocation working too.
+        run: |
+          set -euo pipefail
+          find scripts -name '*.sh' -exec chmod +x {} +
+
+      - name: Install build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang-18 \
+            cmake \
+            curl \
+            file \
+            git \
+            libssl-dev \
+            librsvg2-bin \
+            lld-18 \
+            llvm-18 \
+            ninja-build \
+            pkg-config \
+            python3 \
+            python3-pyelftools \
+            unzip \
+            wget \
+            xz-utils
+          sudo ln -sf /usr/lib/llvm-18/bin/llvm-config /usr/local/bin/llvm-config
+
+      - name: Resolve PS5 Payload SDK release
+        id: sdk
+        run: |
+          set -euo pipefail
+          tag="$(curl -fsSL \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Cache PS5 Payload SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PS5_PAYLOAD_SDK }}
+          key: ps5-payload-sdk-${{ runner.os }}-${{ steps.sdk.outputs.tag }}
+
+      - name: Install PS5 Payload SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "${tmp}/sdk.zip" \
+            "https://github.com/ps5-payload-dev/sdk/releases/download/${{ steps.sdk.outputs.tag }}/ps5-payload-sdk.zip"
+          unzip -q "${tmp}/sdk.zip" -d "${tmp}/out"
+          root="$(find "${tmp}/out" -maxdepth 2 -type d -name 'ps5-payload-sdk' | head -1 || true)"
+          if [[ -z "${root}" && -x "${tmp}/out/bin/prospero-cmake" ]]; then
+            root="${tmp}/out"
+          fi
+          [[ -n "${root}" && -x "${root}/bin/prospero-cmake" ]] || {
+            echo "unexpected SDK zip layout" >&2
+            find "${tmp}/out" | head
+            exit 1
+          }
+          rm -rf "${PS5_PAYLOAD_SDK}"
+          mkdir -p "$(dirname "${PS5_PAYLOAD_SDK}")"
+          cp -a "${root}" "${PS5_PAYLOAD_SDK}"
+          rm -rf "${tmp}"
+          test -x "${PS5_PAYLOAD_SDK}/bin/prospero-cmake"
+
+      - name: Resolve PacBrew (libcurl) release
+        id: pacbrew
+        run: |
+          set -euo pipefail
+          tag="$(curl -fsSL \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/ps5-payload-dev/pacbrew-repo/releases/latest \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Cache PacBrew libraries
+        id: pacbrew-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PS5_PAYLOAD_SDK }}/target/user/homebrew
+          key: ps5-pacbrew-${{ runner.os }}-${{ steps.pacbrew.outputs.tag }}
+
+      - name: Install PacBrew libraries (libcurl + OpenSSL)
+        # The base PS5 Payload SDK does not include libcurl. It ships
+        # separately from ps5-payload-dev/pacbrew-repo as a prebuilt
+        # ports bundle and is merged underneath the SDK's own tree.
+        if: steps.pacbrew-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "${tmp}/pacbrew.tar.gz" \
+            "https://github.com/ps5-payload-dev/pacbrew-repo/releases/download/${{ steps.pacbrew.outputs.tag }}/ps5-payload-dev.tar.gz"
+          tar --no-same-owner -xzf "${tmp}/pacbrew.tar.gz" -C "${tmp}"
+          src="$(find "${tmp}" -maxdepth 6 -type d -path '*/target/user/homebrew' | head -1 || true)"
+          [[ -n "${src}" ]] || {
+            echo "could not find target/user/homebrew in the pacbrew-repo release" >&2
+            find "${tmp}" -maxdepth 4 >&2
+            exit 1
+          }
+          mkdir -p "${PS5_PAYLOAD_SDK}/target/user"
+          rm -rf "${PS5_PAYLOAD_SDK}/target/user/homebrew"
+          cp -a "${src}" "${PS5_PAYLOAD_SDK}/target/user/homebrew"
+          rm -rf "${tmp}"
+          test -f "${PS5_PAYLOAD_SDK}/target/user/homebrew/include/curl/curl.h"
+          test -f "${PS5_PAYLOAD_SDK}/target/user/homebrew/lib/libcurl.a"
+
+      - name: Ensure CA bundle for cheat catalog HTTP
+        # FonSyHen embeds this PEM file into the util ELF (.incbin) so curl
+        # can verify TLS certificates at runtime on the PS5. Any current,
+        # valid root bundle works; use the runner's own trust store so this
+        # never depends on the exact contents of the pacbrew-repo release.
+        run: |
+          set -euo pipefail
+          mkdir -p "${PS5_PAYLOAD_SDK}/target/user/homebrew/etc"
+          cp /etc/ssl/certs/ca-certificates.crt \
+            "${PS5_PAYLOAD_SDK}/target/user/homebrew/etc/ca-bundle.crt"
+          test -s "${PS5_PAYLOAD_SDK}/target/user/homebrew/etc/ca-bundle.crt"
+
+      - name: Build FonSyHen
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-18/bin:${PS5_PAYLOAD_SDK}/bin:${PATH}"
+          export LLVM_CONFIG="${LLVM_CONFIG}"
+          export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}"
+          bash scripts/build.sh --release --jobs "$(nproc)"
+
+      - name: Stage nightly-build
+        run: |
+          set -euo pipefail
+          test -f build/bin/FonSyHen.elf
+          rm -rf dist
+          mkdir -p dist
+          cp -f build/bin/FonSyHen.elf dist/FonSyHen.elf
+          {
+            echo "name=nightly-build"
+            echo "branch=${GITHUB_REF_NAME}"
+            echo "commit=${GITHUB_SHA}"
+            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "build_type=Release"
+          } > dist/BUILD_INFO.txt
+          (cd dist && sha256sum FonSyHen.elf BUILD_INFO.txt > SHA256SUMS)
+
+      - name: Upload nightly-build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish rolling nightly-build release
+        uses: ncipollo/release-action@v1
+        with:
+          token: ${{ github.token }}
+          tag: nightly
+          name: nightly-build
+          commit: ${{ github.sha }}
+          allowUpdates: true
+          replacesArtifacts: true
+          removeArtifacts: true
+          prerelease: true
+          makeLatest: false
+          artifacts: dist/FonSyHen.elf,dist/BUILD_INFO.txt,dist/SHA256SUMS
+          body: |
+            Rolling **nightly-build** from `dev`.
+
+            - Branch: `${{ github.ref_name }}`
+            - Commit: `${{ github.sha }}`
+            - Build type: Release
+
+            Download `FonSyHen.elf`. This is not a tagged stable release.
