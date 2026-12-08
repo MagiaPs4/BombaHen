@@ -1,0 +1,219 @@
+name: Release PS5-LiteJB
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (defaults to v<VERSION>)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_TYPE: stable
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      full_version: ${{ steps.version.outputs.full_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version and verify tag
+        id: version
+        run: |
+          FULL="$(python3 tools/gen_version.py --print)"
+          if [ -z "$FULL" ]; then
+            echo "Error: empty version"
+            exit 1
+          fi
+          TAG="v${FULL}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [ "$TAG" != "v${FULL}" ]; then
+              echo "Tag $TAG does not match VERSION (v${FULL})"
+              exit 1
+            fi
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "full_version=${FULL}" >> "$GITHUB_OUTPUT"
+          echo "Building PS5-LiteJB ${TAG} (${FULL})"
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-18 lld-18 llvm-18 make python3 \
+            python3-pyelftools librsvg2-bin xxd wget curl unzip openssl ca-certificates
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          echo "LLVM_CONFIG=/usr/lib/llvm-18/bin/llvm-config" >> "$GITHUB_ENV"
+
+      - name: Install PS5 Payload SDK
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SDK_URL="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest | \
+            python3 -c "import sys,json; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if a['name']=='ps5-payload-sdk.zip'))")"
+          curl -fsSL -o "$RUNNER_TEMP/ps5-payload-sdk.zip" "$SDK_URL"
+          sudo mkdir -p /opt
+          sudo unzip -q -o "$RUNNER_TEMP/ps5-payload-sdk.zip" -d /opt
+          sudo chown -R "$(id -u):$(id -g)" /opt/ps5-payload-sdk
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+          echo "/opt/ps5-payload-sdk/bin" >> "$GITHUB_PATH"
+          /opt/ps5-payload-sdk/bin/prospero-clang --version
+
+      - name: Build static libmicrohttpd for PS5 SDK
+        run: |
+          bash third_party/ps5-webkit-remote-loader/build_deps.sh
+
+      - name: Build ELF, PC Host, and run tests
+        run: |
+          set -euo pipefail
+          FULL="${{ steps.version.outputs.full_version }}"
+          export BUILD_VERSION="$FULL"
+          ./tools/download_deps.sh
+          make clean all
+          cp installer.elf "PS5_LiteJB_v${FULL}.elf"
+          make host HOST_PAYLOAD="PS5_LiteJB_v${FULL}.elf"
+          cp ps5-litejb-host.py "ps5-litejb-host_v${FULL}.py"
+          python3 tools/verify_ps5_elf.py "PS5_LiteJB_v${FULL}.elf"
+          make test
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-build
+          if-no-files-found: error
+          path: |
+            PS5_LiteJB_v*.elf
+            ps5-litejb-host_v*.py
+            assets/icon.ico
+          retention-days: 1
+
+  build-windows:
+    needs: build-linux
+    runs-on: windows-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-build
+          path: .
+
+      - name: Build Windows executable
+        run: |
+          pyinstaller --onefile --noconfirm --icon assets/icon.ico --name "ps5-litejb-host_v${{ needs.build-linux.outputs.full_version }}" "ps5-litejb-host_v${{ needs.build-linux.outputs.full_version }}.py"
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          if-no-files-found: error
+          path: dist/ps5-litejb-host_v*.exe
+          retention-days: 1
+
+  create-release:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-build
+          path: .
+
+      - name: Download Windows executable
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-build
+          path: .
+
+      - name: Publish GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.build-linux.outputs.tag }}"
+          FULL="${{ needs.build-linux.outputs.full_version }}"
+          REPO="${{ github.repository }}"
+
+          ELF="PS5_LiteJB_v${FULL}.elf"
+          PY="ps5-litejb-host_v${FULL}.py"
+          EXE="ps5-litejb-host_v${FULL}.exe"
+
+          sha256sum "$ELF" "$PY" "$EXE" > SHA256SUMS.txt
+          python3 - "$TAG" "$FULL" "$REPO" <<'PY'
+          import re, sys
+
+          tag, full, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          elf = f"PS5_LiteJB_v{full}.elf"
+          py = f"ps5-litejb-host_v{full}.py"
+          exe = f"ps5-litejb-host_v{full}.exe"
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog, re.S | re.M)
+          notes = m.group(1).strip() if m else f"Automated release for {tag}"
+          sums = open("SHA256SUMS.txt", encoding="utf-8").read().strip()
+
+          body = "\n".join([
+              f"## PS5-LiteJB {tag}",
+              "",
+              notes,
+              "",
+              "---",
+              "",
+              "### Downloads",
+              "| Platform | File |",
+              "|---|---|",
+              f"| **PS5** (Offline Tile Installer) | [{elf}](https://github.com/{repo}/releases/download/{tag}/{elf}) |",
+              f"| **macOS / Linux / WSL** (PC Host) | [{py}](https://github.com/{repo}/releases/download/{tag}/{py}) |",
+              f"| **Windows** (Standalone EXE Host) | [{exe}](https://github.com/{repo}/releases/download/{tag}/{exe}) |",
+              f"| **Checksums** | [SHA256SUMS.txt](https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt) |",
+              "",
+              "> **Note:** When using the PC host via **Settings → User's Guide**, press **△ Reload** or perform a clean PS5 reboot and retry if an attempt hits a timing error (it only runs once per boot).",
+              "",
+              "```",
+              sums,
+              "```",
+              "",
+          ])
+          open("release_body.md", "w", encoding="utf-8").write(body)
+          PY
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file release_body.md
+            gh release upload "$TAG" "$ELF" "$PY" "$EXE" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file release_body.md "$ELF" "$PY" "$EXE" SHA256SUMS.txt
+          fi
