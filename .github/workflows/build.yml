@@ -10,8 +10,6 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Install build tools
         run: |
@@ -19,15 +17,38 @@ jobs:
           sudo apt-get install -y build-essential cmake clang lld autoconf automake \
             libtool pkg-config python3 wget unzip
 
-      - name: Fetch dependencies if submodules are missing
+      - name: Fetch dependencies
         run: |
-          git config -f .gitmodules --get-regexp '\.path$' | while read key path; do
-            name=${key#submodule.}; name=${name%.path}
-            url=$(git config -f .gitmodules --get "submodule.$name.url")
-            if [ -z "$(ls -A "$path" 2>/dev/null)" ]; then
-              echo "Cloning $url into $path"
-              rm -rf "$path"
-              git clone --depth 1 --recurse-submodules "$url" "$path"
+          # The Makefile needs .gitmodules and the vendor/ folders.
+          # GitHub web upload skips dotfiles and empty folders, so recreate them here.
+          cat > .gitmodules <<'EOF'
+          [submodule "vendor/libsmb2"]
+          	path = vendor/libsmb2
+          	url = https://github.com/sahlberg/libsmb2.git
+          [submodule "vendor/browser-fullscreen"]
+          	path = vendor/browser-fullscreen
+          	url = https://github.com/owendswang/ps5-web-browser-fullscreen.git
+          [submodule "vendor/yxml"]
+          	path = vendor/yxml
+          	url = https://github.com/getdnsapi/yxml.git
+          [submodule "vendor/curl"]
+          	path = vendor/curl
+          	url = https://github.com/curl/curl.git
+          [submodule "vendor/ntfs-3g"]
+          	path = vendor/ntfs-3g
+          	url = https://github.com/tuxera/ntfs-3g.git
+          EOF
+          mkdir -p vendor
+          for entry in \
+            libsmb2=https://github.com/sahlberg/libsmb2.git \
+            browser-fullscreen=https://github.com/owendswang/ps5-web-browser-fullscreen.git \
+            yxml=https://github.com/getdnsapi/yxml.git \
+            curl=https://github.com/curl/curl.git \
+            ntfs-3g=https://github.com/tuxera/ntfs-3g.git; do
+            name=${entry%%=*}; url=${entry#*=}
+            if [ -z "$(ls -A vendor/$name 2>/dev/null)" ]; then
+              rm -rf "vendor/$name"
+              git clone --depth 1 "$url" "vendor/$name"
             fi
           done
 
@@ -39,7 +60,9 @@ jobs:
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
 
       - name: Build
-        run: make
+        run: |
+          chmod +x install-libmicrohttpd.sh gen-asset-module.py
+          make
 
       - name: Upload ELF
         uses: actions/upload-artifact@v4
